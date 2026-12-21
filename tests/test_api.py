@@ -1,0 +1,63 @@
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from app.db import Base, engine, get_db
+from app.main import app
+
+VENDEDOR, COMPRADOR = "900000001", "900000002"
+COMPRA = {"terreno_id": 990001, "comprador_cedula": COMPRADOR, "tarjeta": "1" * 16,
+          "cvv": "123", "fecha": "2026-08-20"}
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("ADMIN_USER", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "test")
+    Base.metadata.create_all(engine)
+    # todo ocurre dentro de una transacción que se revierte: no ensucia la base
+    with engine.connect() as conn:
+        transaccion = conn.begin()
+        with Session(conn, join_transaction_mode="create_savepoint") as db:
+            app.dependency_overrides[get_db] = lambda: db
+            cliente = TestClient(app)
+            cliente.auth = ("admin", "test")
+            yield cliente
+        transaccion.rollback()
+    app.dependency_overrides.clear()
+
+
+def preparar(client):
+    for cedula, saldo in ((VENDEDOR, 0), (COMPRADOR, 500_000_000)):
+        r = client.post("/personas", json={"cedula": cedula, "nombre": "Prueba", "saldo": saldo})
+        assert r.status_code == 201
+    r = client.post("/terrenos", json={"id": 990001, "ubicacion": "Manga", "estrato": 4,
+                                       "metros": 76, "propietario_cedula": VENDEDOR})
+    assert r.json()["precio"] == 323_000_000
+
+
+def saldos(client):
+    return {p["cedula"]: p["saldo"] for p in client.get("/personas").json()}
+
+
+def test_compra_transfiere_saldo(client):
+    preparar(client)
+    assert client.post("/compras", json=COMPRA).status_code == 201
+    assert saldos(client)[VENDEDOR] == 323_000_000
+    assert saldos(client)[COMPRADOR] == 177_000_000
+
+
+def test_saldo_insuficiente_no_mueve_dinero(client):
+    preparar(client)
+    r = client.post("/compras", json={**COMPRA, "oferta": 600_000_000})
+    assert r.status_code == 400
+    assert saldos(client)[COMPRADOR] == 500_000_000
+
+
+def test_cedula_invalida(client):
+    r = client.post("/personas", json={"cedula": "12", "nombre": "X", "saldo": 0})
+    assert r.status_code == 422
+
+
+def test_requiere_credenciales():
+    assert TestClient(app).get("/personas").status_code == 401

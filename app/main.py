@@ -1,0 +1,162 @@
+import os
+import secrets
+from contextlib import asynccontextmanager
+from datetime import date
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db import Base, Persona, Terreno, Transaccion, engine, get_db
+
+PRECIO_M2 = {1: 1_000_000, 2: 1_800_000, 3: 3_250_000, 4: 4_250_000, 5: 5_000_000, 6: 7_000_000}
+MESES = ["agosto", "septiembre", "octubre", "noviembre"]
+
+Texto = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+Cedula = Annotated[str, StringConstraints(pattern=r"^[0-9]{6,12}$")]
+DB = Annotated[Session, Depends(get_db)]
+
+
+class PersonaIn(BaseModel):
+    cedula: Cedula
+    nombre: Texto
+    saldo: int = Field(ge=0, le=10**15)
+
+
+class TerrenoIn(BaseModel):
+    id: int = Field(gt=0, le=2_000_000_000)
+    ubicacion: Texto
+    estrato: int = Field(ge=1, le=6)
+    metros: float = Field(gt=0, le=1_000_000)
+    propietario_cedula: Cedula
+
+
+class CompraIn(BaseModel):
+    terreno_id: int
+    comprador_cedula: Cedula
+    tarjeta: str = Field(pattern=r"^[0-9]{16,20}$")  # solo se valida, no se guarda
+    cvv: str = Field(pattern=r"^[0-9]{3}$")
+    fecha: date
+    oferta: int | None = Field(None, gt=0)
+    retirar_de_venta: bool = False
+
+
+def exigir(condicion, mensaje, codigo=400):
+    if not condicion:
+        raise HTTPException(codigo, mensaje)
+
+
+def fila(obj):
+    return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
+
+
+def admin(cred: Annotated[HTTPBasicCredentials, Depends(HTTPBasic())]):
+    usuario = os.getenv("ADMIN_USER", "admin")
+    clave = os.getenv("ADMIN_PASSWORD", "")
+    ok_usuario = secrets.compare_digest(cred.username.encode(), usuario.encode())
+    ok_clave = secrets.compare_digest(cred.password.encode(), clave.encode())
+    if not (clave and ok_usuario and ok_clave):
+        raise HTTPException(401, "Credenciales inválidas", {"WWW-Authenticate": "Basic"})
+
+
+api = APIRouter(dependencies=[Depends(admin)])
+
+
+@api.post("/personas", status_code=201)
+def crear_persona(datos: PersonaIn, db: DB):
+    exigir(not db.get(Persona, datos.cedula), "Ya existe una persona con esa cédula.", 409)
+    persona = Persona(**datos.model_dump())
+    db.add(persona)
+    db.commit()
+    return fila(persona)
+
+
+@api.get("/personas")
+def listar_personas(db: DB):
+    return [fila(p) for p in db.scalars(select(Persona).order_by(Persona.nombre))]
+
+
+@api.post("/terrenos", status_code=201)
+def crear_terreno(datos: TerrenoIn, db: DB):
+    exigir(not db.get(Terreno, datos.id), "Ya existe un terreno con ese ID.", 409)
+    exigir(db.get(Persona, datos.propietario_cedula), "El propietario no existe.", 404)
+    terreno = Terreno(**datos.model_dump(), precio=round(PRECIO_M2[datos.estrato] * datos.metros))
+    db.add(terreno)
+    db.commit()
+    return fila(terreno)
+
+
+@api.get("/terrenos")
+def listar_terrenos(db: DB):
+    return [fila(t) for t in db.scalars(select(Terreno).order_by(Terreno.id))]
+
+
+@api.patch("/terrenos/{terreno_id}/venta")
+def alternar_venta(terreno_id: int, db: DB):
+    terreno = db.get(Terreno, terreno_id, with_for_update=True)
+    exigir(terreno, "El terreno no existe.", 404)
+    terreno.en_venta = not terreno.en_venta
+    db.commit()
+    return fila(terreno)
+
+
+@api.post("/compras", status_code=201)
+def comprar(datos: CompraIn, db: DB):
+    # FOR UPDATE evita que dos compras simultáneas vendan el mismo predio o gasten dos veces
+    terreno = db.get(Terreno, datos.terreno_id, with_for_update=True)
+    exigir(terreno, "El terreno no existe.", 404)
+    exigir(terreno.en_venta, "El terreno no está en venta.")
+    cc_comprador, cc_vendedor = datos.comprador_cedula, terreno.propietario_cedula
+    exigir(cc_comprador != cc_vendedor, "El comprador ya es el propietario de este terreno.")
+    personas = {cc: db.get(Persona, cc, with_for_update=True) for cc in sorted([cc_comprador, cc_vendedor])}
+    comprador, vendedor = personas[cc_comprador], personas[cc_vendedor]
+    exigir(comprador, "El comprador no existe.", 404)
+    precio = datos.oferta or terreno.precio
+    exigir(comprador.saldo >= precio, "Saldo insuficiente.")
+
+    comprador.saldo -= precio
+    vendedor.saldo += precio
+    terreno.propietario_cedula = cc_comprador
+    terreno.en_venta = not datos.retirar_de_venta
+    tx = Transaccion(fecha=datos.fecha, comprador_cedula=cc_comprador, vendedor_cedula=cc_vendedor,
+                     terreno_id=terreno.id, monto=precio)
+    db.add(tx)
+    db.commit()
+    return fila(tx)
+
+
+@api.get("/transacciones")
+def historial(db: DB):
+    return [fila(t) for t in db.scalars(select(Transaccion).order_by(Transaccion.id))]
+
+
+@api.get("/reportes/ventas")
+def reporte_ventas(db: DB):
+    totales = [0] * 4
+    for t in db.scalars(select(Transaccion)):
+        if 8 <= t.fecha.month <= 11:
+            totales[t.fecha.month - 8] += t.monto
+    filas, antes = [], None
+    for mes, total in zip(MESES, totales):
+        crecimiento = round((total - antes) / antes * 100, 2) if antes else None
+        filas.append({"mes": mes, "total": total, "crecimiento_pct": crecimiento})
+        antes = total
+    return filas
+
+
+@asynccontextmanager
+async def lifespan(_):
+    Base.metadata.create_all(engine)
+    yield
+
+
+app = FastAPI(title="TERRASOFT API", lifespan=lifespan)
+app.include_router(api)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
